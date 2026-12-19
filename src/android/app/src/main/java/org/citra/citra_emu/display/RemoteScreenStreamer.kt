@@ -39,9 +39,13 @@ class RemoteScreenStreamer {
         var active = false
 
         const val PORT = 5001
-        const val WIDTH = 320
-        const val HEIGHT = 240
-        const val BITRATE = 2_500_000
+        // Azahar fuerza un tamaño mínimo de ventana según el layout principal (hasta 720x240 o
+        // 400x480). Si la superficie es más chica, el layout queda más grande que la imagen y
+        // los toques se corren. 800x600 (4:3) supera todos los mínimos y la pantalla inferior
+        // (320x240) la llena exacta, a escala 2.5.
+        const val WIDTH = 800
+        const val HEIGHT = 600
+        const val BITRATE = 5_000_000
         const val FPS = 60
         private const val MAX_PAYLOAD = 1200
         private const val HEADER = 9
@@ -198,8 +202,11 @@ class RemoteScreenStreamer {
                         haveSeq = true
                         lastSeq = seq
                         val down = buf[5].toInt() != 0
-                        val x = (((buf[6].toInt() and 0xFF) shl 8) or (buf[7].toInt() and 0xFF)).toFloat()
-                        val y = (((buf[8].toInt() and 0xFF) shl 8) or (buf[9].toInt() and 0xFF)).toFloat()
+                        // El cliente manda coordenadas normalizadas 0..65535 sobre la imagen
+                        val nx = ((buf[6].toInt() and 0xFF) shl 8) or (buf[7].toInt() and 0xFF)
+                        val ny = ((buf[8].toInt() and 0xFF) shl 8) or (buf[9].toInt() and 0xFF)
+                        val x = nx * (WIDTH - 1) / 65535f
+                        val y = ny * (HEIGHT - 1) / 65535f
                         if (down) {
                             if (!touching) {
                                 touching = true
