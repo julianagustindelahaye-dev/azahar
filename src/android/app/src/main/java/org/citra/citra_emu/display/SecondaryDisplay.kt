@@ -127,6 +127,8 @@ class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
             return
         }
 
+   // Fork: modo remoto
+        if (RemoteScreenStreamer.active) return     
         if (!powerManager.isInteractive) return
 
         // intentional cache a local copy to avoid frequent calls to getSecondaryDisplays()
