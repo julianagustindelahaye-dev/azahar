@@ -35,6 +35,7 @@ import org.citra.citra_emu.databinding.ActivityEmulationBinding
 import org.citra.citra_emu.dialogs.NetPlayDialog
 import org.citra.citra_emu.display.ScreenAdjustmentUtil
 import org.citra.citra_emu.display.SecondaryDisplay
+import org.citra.citra_emu.display.RemoteScreenStreamer
 import org.citra.citra_emu.features.input.GamepadEventHandler
 import org.citra.citra_emu.features.input.GamepadHelper
 import org.citra.citra_emu.features.settings.model.BooleanSetting
@@ -66,6 +67,7 @@ class EmulationActivity : AppCompatActivity() {
     private lateinit var screenAdjustmentUtil: ScreenAdjustmentUtil
     private lateinit var gamepadEventHandler: GamepadEventHandler
     lateinit var secondaryDisplayManager: SecondaryDisplay
+      private var remoteStreamer: RemoteScreenStreamer? = null
 
     private val onShutdown = Runnable {
         if (intent.getBooleanExtra("launchedFromShortcut", false)) {
@@ -130,6 +132,9 @@ class EmulationActivity : AppCompatActivity() {
         val game = processGame
 
         loadGameSettings(game)
+
+        RemoteScreenStreamer.configureSettings()
+        remoteStreamer = RemoteScreenStreamer().also { it.start() }
 
         secondaryDisplayManager = SecondaryDisplay(this)
         secondaryDisplayManager.updateDisplay()
@@ -301,6 +306,8 @@ class EmulationActivity : AppCompatActivity() {
         NativeLibrary.playTimeManagerStop()
         isEmulationRunning = false
         instance = null
+        remoteStreamer?.stop()
+        remoteStreamer = null
         secondaryDisplayManager.releasePresentation()
         secondaryDisplayManager.releaseVD()
 
