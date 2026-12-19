@@ -64,6 +64,8 @@ class RemoteScreenStreamer {
     @Volatile private var running = false
     @Volatile private var client: SocketAddress? = null
     @Volatile private var lastSeen = 0L
+    @Volatile private var framesOut = 0    // frames que salieron del codificador
+    @Volatile private var touchesRx = 0    // toques recibidos del cliente
 
     private var codec: MediaCodec? = null
     private var inputSurface: Surface? = null
@@ -184,6 +186,7 @@ class RemoteScreenStreamer {
             lastSeen = System.nanoTime()
 
             when (buf[0].toInt()) {
+                1 -> sendStatus(s, from)
                 3 -> requestKeyFrame()
                 2 -> if (p.length >= 10) {
                     val seq = ((buf[1].toInt() and 0xFF) shl 24) or
@@ -191,6 +194,7 @@ class RemoteScreenStreamer {
                         ((buf[3].toInt() and 0xFF) shl 8) or (buf[4].toInt() and 0xFF)
                     val stale = haveSeq && (seq - lastSeq) <= 0
                     if (!stale) {
+                        touchesRx++
                         haveSeq = true
                         lastSeq = seq
                         val down = buf[5].toInt() != 0
@@ -212,6 +216,19 @@ class RemoteScreenStreamer {
             }
         }
         if (touching) NativeLibrary.onSecondaryTouchEvent(0f, 0f, false)
+    }
+
+    /** Respuesta al HELLO: 9 bytes [0x80][framesOut u32][touchesRx u32] para diagnóstico. */
+    private fun sendStatus(s: DatagramSocket, to: SocketAddress) {
+        val b = ByteArray(9)
+        b[0] = 0x80.toByte()
+        val f = framesOut
+        b[1] = (f ushr 24).toByte(); b[2] = (f ushr 16).toByte()
+        b[3] = (f ushr 8).toByte(); b[4] = f.toByte()
+        val t = touchesRx
+        b[5] = (t ushr 24).toByte(); b[6] = (t ushr 16).toByte()
+        b[7] = (t ushr 8).toByte(); b[8] = t.toByte()
+        try { s.send(DatagramPacket(b, b.size, to)) } catch (_: Exception) {}
     }
 
     /** Saca los frames del encoder, los parte en paquetes UDP y los manda al cliente. */
@@ -245,6 +262,7 @@ class RemoteScreenStreamer {
                     out.get(b)
                     csd = b
                 } else {
+                    framesOut++
                     val dest = client
                     if (dest != null) {
                         val key = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
