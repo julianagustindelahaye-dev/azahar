@@ -1,0 +1,288 @@
+// Copyright 2026 Azahar Emulator Project contributors
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
+
+package org.citra.citra_emu.display
+
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.os.Build
+import android.os.Bundle
+import android.view.Surface
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetSocketAddress
+import java.net.SocketAddress
+import kotlin.concurrent.thread
+import org.citra.citra_emu.NativeLibrary
+import org.citra.citra_emu.features.settings.model.BooleanSetting
+import org.citra.citra_emu.features.settings.model.CitraSettings
+import org.citra.citra_emu.features.settings.model.IntSetting
+import org.citra.citra_emu.features.settings.utils.SettingsFile
+import org.citra.citra_emu.utils.Log
+
+/**
+ * Sends the 3DS bottom screen to another Android device over UDP and receives its touches.
+ *
+ * Idea: Azahar already renders a "secondary display" into an arbitrary Surface. Here that
+ * Surface is the input surface of an H.264 encoder, so the secondary window (layout
+ * BOTTOM_SCREEN, 320x240) is encoded directly on the GPU/encoder with no copies.
+ * Touches received from the client are injected through the existing secondary-window
+ * touch entry points. Wire format: see PROTOCOL.md.
+ */
+class RemoteScreenStreamer {
+
+    companion object {
+        /** True while this fork streams instead of using a real secondary display. */
+        @Volatile
+        var active = false
+
+        const val PORT = 5001
+        const val WIDTH = 320
+        const val HEIGHT = 240
+        const val BITRATE = 2_500_000
+        const val FPS = 60
+        private const val MAX_PAYLOAD = 1200
+        private const val HEADER = 9
+        private const val MAX_FRAGS = 200
+        private const val CLIENT_TIMEOUT_NS = 3_000_000_000L
+
+        /** Forces "secondary display enabled, layout = bottom screen". */
+        fun configureSettings() {
+            val s = CitraSettings.activeSettings
+            s.setByCurrentState(BooleanSetting.ENABLE_SECONDARY_DISPLAY, true)
+            s.setByCurrentState(
+                IntSetting.SECONDARY_DISPLAY_LAYOUT,
+                SecondaryDisplayLayout.BOTTOM_SCREEN.int
+            )
+            SettingsFile.saveSetting(BooleanSetting.ENABLE_SECONDARY_DISPLAY, s)
+            SettingsFile.saveSetting(IntSetting.SECONDARY_DISPLAY_LAYOUT, s)
+        }
+    }
+
+    @Volatile private var running = false
+    @Volatile private var client: SocketAddress? = null
+    @Volatile private var lastSeen = 0L
+
+    private var codec: MediaCodec? = null
+    private var inputSurface: Surface? = null
+    private var socket: DatagramSocket? = null
+    private val threads = mutableListOf<Thread>()
+
+    private fun createCodec(cbr: Boolean): MediaCodec {
+        val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, WIDTH, HEIGHT)
+        fmt.setInteger(
+            MediaFormat.KEY_COLOR_FORMAT,
+            MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+        )
+        fmt.setInteger(MediaFormat.KEY_BIT_RATE, BITRATE)
+        fmt.setInteger(MediaFormat.KEY_FRAME_RATE, FPS)
+        fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2) // red de seguridad; el resto a demanda
+        fmt.setInteger(
+            MediaFormat.KEY_PROFILE,
+            MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline
+        )
+        fmt.setInteger(MediaFormat.KEY_PRIORITY, 0) // tiempo real
+        fmt.setInteger("prepend-sps-pps-to-idr-frames", 1) // lo respetan varios fabricantes
+        if (Build.VERSION.SDK_INT >= 29) fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+        if (Build.VERSION.SDK_INT >= 30) fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        if (cbr) {
+            fmt.setInteger(
+                MediaFormat.KEY_BITRATE_MODE,
+                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+            )
+        }
+        val c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        try {
+            c.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        } catch (e: Exception) {
+            c.release()
+            throw e
+        }
+        return c
+    }
+
+    fun start() {
+        if (running) return
+        running = true
+        active = true
+
+        val c = try {
+            createCodec(true)
+        } catch (e: Exception) {
+            Log.warning("RemoteScreenStreamer: CBR no soportado, reintento sin CBR")
+            createCodec(false)
+        }
+        val surface = c.createInputSurface()
+        c.start()
+        codec = c
+        inputSurface = surface
+
+        val sock = DatagramSocket(null)
+        sock.reuseAddress = true
+        sock.bind(InetSocketAddress(PORT))
+        socket = sock
+
+        threads.add(thread(name = "remote-rx", isDaemon = true) { rxLoop(sock) })
+        threads.add(thread(name = "remote-tx", isDaemon = true) { txLoop(c, sock) })
+
+        // El renderer nativo dibuja la "pantalla secundaria" en esta Surface.
+        NativeLibrary.secondarySurfaceChanged(surface)
+        Log.debug("RemoteScreenStreamer: escuchando en UDP $PORT, ${WIDTH}x$HEIGHT")
+    }
+
+    fun stop() {
+        if (!running) return
+        running = false
+        active = false
+        try { NativeLibrary.secondarySurfaceDestroyed() } catch (_: Throwable) {}
+        socket?.close()
+        threads.forEach { it.interrupt() }
+        threads.forEach { try { it.join(300) } catch (_: Exception) {} }
+        threads.clear()
+        try { codec?.stop() } catch (_: Exception) {}
+        try { codec?.release() } catch (_: Exception) {}
+        try { inputSurface?.release() } catch (_: Exception) {}
+        codec = null
+        inputSurface = null
+        socket = null
+        client = null
+    }
+
+    fun requestKeyFrame() {
+        try {
+            codec?.setParameters(Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+            })
+        } catch (_: Exception) {}
+    }
+
+    /** Recibe HELLO / TOUCH / REQ_IDR del cliente. */
+    private fun rxLoop(s: DatagramSocket) {
+        val buf = ByteArray(64)
+        val p = DatagramPacket(buf, buf.size)
+        var lastSeq = 0
+        var haveSeq = false
+        var touching = false
+
+        while (running) {
+            try {
+                p.length = buf.size
+                s.receive(p)
+            } catch (e: Exception) {
+                if (!running) break else continue
+            }
+            if (p.length < 1) continue
+
+            val from = p.socketAddress
+            if (client != from) {          // cliente nuevo (o cambió de puerto)
+                client = from
+                haveSeq = false
+                requestKeyFrame()
+            }
+            lastSeen = System.nanoTime()
+
+            when (buf[0].toInt()) {
+                3 -> requestKeyFrame()
+                2 -> if (p.length >= 10) {
+                    val seq = ((buf[1].toInt() and 0xFF) shl 24) or
+                        ((buf[2].toInt() and 0xFF) shl 16) or
+                        ((buf[3].toInt() and 0xFF) shl 8) or (buf[4].toInt() and 0xFF)
+                    val stale = haveSeq && (seq - lastSeq) <= 0
+                    if (!stale) {
+                        haveSeq = true
+                        lastSeq = seq
+                        val down = buf[5].toInt() != 0
+                        val x = (((buf[6].toInt() and 0xFF) shl 8) or (buf[7].toInt() and 0xFF)).toFloat()
+                        val y = (((buf[8].toInt() and 0xFF) shl 8) or (buf[9].toInt() and 0xFF)).toFloat()
+                        if (down) {
+                            if (!touching) {
+                                touching = true
+                                NativeLibrary.onSecondaryTouchEvent(x, y, true)
+                            } else {
+                                NativeLibrary.onSecondaryTouchMoved(x, y)
+                            }
+                        } else if (touching) {
+                            touching = false
+                            NativeLibrary.onSecondaryTouchEvent(0f, 0f, false)
+                        }
+                    }
+                }
+            }
+        }
+        if (touching) NativeLibrary.onSecondaryTouchEvent(0f, 0f, false)
+    }
+
+    /** Saca los frames del encoder, los parte en paquetes UDP y los manda al cliente. */
+    private fun txLoop(c: MediaCodec, s: DatagramSocket) {
+        val info = MediaCodec.BufferInfo()
+        var csd: ByteArray? = null
+        var frameId = 0
+        val pkt = ByteArray(HEADER + MAX_PAYLOAD)
+        val dp = DatagramPacket(pkt, pkt.size)
+
+        while (running) {
+            val i = try {
+                c.dequeueOutputBuffer(info, 10_000)
+            } catch (e: IllegalStateException) {
+                break
+            } catch (e: Exception) {
+                if (!running) break else continue
+            }
+
+            if (client != null && System.nanoTime() - lastSeen > CLIENT_TIMEOUT_NS) {
+                client = null   // el cliente se fue: dejamos de transmitir
+            }
+            if (i < 0) continue
+
+            val out = c.getOutputBuffer(i)
+            if (out != null && info.size > 0) {
+                if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                    val b = ByteArray(info.size)
+                    out.position(info.offset)
+                    out.limit(info.offset + info.size)
+                    out.get(b)
+                    csd = b
+                } else {
+                    val dest = client
+                    if (dest != null) {
+                        val key = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                        val cfg = csd
+                        val prefix = if (key && cfg != null) cfg.size else 0
+                        val frame = ByteArray(prefix + info.size)
+                        if (prefix > 0 && cfg != null) System.arraycopy(cfg, 0, frame, 0, prefix)
+                        out.position(info.offset)
+                        out.limit(info.offset + info.size)
+                        out.get(frame, prefix, info.size)
+
+                        val cnt = (frame.size + MAX_PAYLOAD - 1) / MAX_PAYLOAD
+                        if (cnt in 1..MAX_FRAGS) {
+                            val id = frameId++
+                            for (k in 0 until cnt) {
+                                val off = k * MAX_PAYLOAD
+                                val len = minOf(MAX_PAYLOAD, frame.size - off)
+                                pkt[0] = (id ushr 24).toByte()
+                                pkt[1] = (id ushr 16).toByte()
+                                pkt[2] = (id ushr 8).toByte()
+                                pkt[3] = id.toByte()
+                                pkt[4] = (k ushr 8).toByte()
+                                pkt[5] = k.toByte()
+                                pkt[6] = (cnt ushr 8).toByte()
+                                pkt[7] = cnt.toByte()
+                                pkt[8] = if (key) 1 else 0
+                                System.arraycopy(frame, off, pkt, HEADER, len)
+                                dp.setData(pkt, 0, HEADER + len)
+                                dp.socketAddress = dest
+                                try { s.send(dp) } catch (_: Exception) {}
+                            }
+                        } else {
+                            requestKeyFrame()
+                        }
+                    }
+                }
+            }
+            try { c.releaseOutputBuffer(i, false) } catch (_: Exception) {}
+        }
+    }
+}
