@@ -52,14 +52,15 @@ class RemoteScreenStreamer {
         private const val MAX_FRAGS = 200
         private const val CLIENT_TIMEOUT_NS = 3_000_000_000L
 
-        /** Bits del mensaje de botones: A B X Y L R START SELECT UP DOWN LEFT RIGHT. */
+        /** Bits del mensaje de botones: A B X Y L R START SELECT UP DOWN LEFT RIGHT ZL ZR. */
         private val BUTTON_CODES = intArrayOf(
             NativeLibrary.ButtonType.BUTTON_A, NativeLibrary.ButtonType.BUTTON_B,
             NativeLibrary.ButtonType.BUTTON_X, NativeLibrary.ButtonType.BUTTON_Y,
             NativeLibrary.ButtonType.TRIGGER_L, NativeLibrary.ButtonType.TRIGGER_R,
             NativeLibrary.ButtonType.BUTTON_START, NativeLibrary.ButtonType.BUTTON_SELECT,
             NativeLibrary.ButtonType.DPAD_UP, NativeLibrary.ButtonType.DPAD_DOWN,
-            NativeLibrary.ButtonType.DPAD_LEFT, NativeLibrary.ButtonType.DPAD_RIGHT
+            NativeLibrary.ButtonType.DPAD_LEFT, NativeLibrary.ButtonType.DPAD_RIGHT,
+            NativeLibrary.ButtonType.BUTTON_ZL, NativeLibrary.ButtonType.BUTTON_ZR
         )
 
         /** Forces "secondary display enabled, layout = bottom screen". */
@@ -81,6 +82,7 @@ class RemoteScreenStreamer {
     @Volatile private var framesOut = 0    // frames que salieron del codificador
     @Volatile private var touchesRx = 0    // toques recibidos del cliente
     @Volatile private var buttonMask = 0   // botones que el cliente tiene apretados
+    private val lastAxes = IntArray(4)      // lx, ly, rx, ry enviados al emulador
 
     private var codec: MediaCodec? = null
     private var inputSurface: Surface? = null
@@ -153,7 +155,7 @@ class RemoteScreenStreamer {
         if (!running) return
         running = false
         active = false
-        applyButtons(0)
+        releaseAll()
         try { NativeLibrary.secondarySurfaceDestroyed() } catch (_: Throwable) {}
         socket?.close()
         threads.forEach { it.interrupt() }
@@ -200,7 +202,7 @@ class RemoteScreenStreamer {
                 client = from
                 haveSeq = false
                 haveBtnSeq = false
-                applyButtons(0)
+                releaseAll()
                 requestKeyFrame()
             }
             lastSeen = System.nanoTime()
@@ -208,6 +210,16 @@ class RemoteScreenStreamer {
             when (buf[0].toInt()) {
                 1 -> sendStatus(s, from)
                 3 -> requestKeyFrame()
+                5 -> if (p.length >= 11) {
+                    val bseq = ((buf[1].toInt() and 0xFF) shl 24) or ((buf[2].toInt() and 0xFF) shl 16) or
+                        ((buf[3].toInt() and 0xFF) shl 8) or (buf[4].toInt() and 0xFF)
+                    if (!(haveBtnSeq && (bseq - lastBtnSeq) <= 0)) {
+                        haveBtnSeq = true
+                        lastBtnSeq = bseq
+                        applyButtons(((buf[5].toInt() and 0xFF) shl 8) or (buf[6].toInt() and 0xFF))
+                        applyAxes(buf[7].toInt(), buf[8].toInt(), buf[9].toInt(), buf[10].toInt())
+                    }
+                }
                 4 -> if (p.length >= 7) {
                     val bseq = ((buf[1].toInt() and 0xFF) shl 24) or ((buf[2].toInt() and 0xFF) shl 16) or
                         ((buf[3].toInt() and 0xFF) shl 8) or (buf[4].toInt() and 0xFF)
@@ -248,6 +260,31 @@ class RemoteScreenStreamer {
             }
         }
         if (touching) NativeLibrary.onSecondaryTouchEvent(0f, 0f, false)
+    }
+
+    /** Suelta todo: botones y sticks. */
+    private fun releaseAll() {
+        applyButtons(0)
+        applyAxes(0, 0, 0, 0)
+    }
+
+    /** Sticks del cliente (-127..127, y positivo = abajo, igual que el overlay de Azahar). */
+    @Synchronized
+    private fun applyAxes(lx: Int, ly: Int, rx: Int, ry: Int) {
+        val nl = intArrayOf(lx.coerceIn(-127, 127), ly.coerceIn(-127, 127))
+        val nr = intArrayOf(rx.coerceIn(-127, 127), ry.coerceIn(-127, 127))
+        if (nl[0] != lastAxes[0] || nl[1] != lastAxes[1]) {
+            lastAxes[0] = nl[0]; lastAxes[1] = nl[1]
+            NativeLibrary.onGamePadMoveEvent(
+                "DualScreenRemote", NativeLibrary.ButtonType.STICK_LEFT, nl[0] / 127f, nl[1] / 127f
+            )
+        }
+        if (nr[0] != lastAxes[2] || nr[1] != lastAxes[3]) {
+            lastAxes[2] = nr[0]; lastAxes[3] = nr[1]
+            NativeLibrary.onGamePadMoveEvent(
+                "DualScreenRemote", NativeLibrary.ButtonType.STICK_C, nr[0] / 127f, nr[1] / 127f
+            )
+        }
     }
 
     /** Aplica el estado de botones del cliente; solo manda al emulador los que cambiaron. */
@@ -296,7 +333,7 @@ class RemoteScreenStreamer {
 
             if (client != null && System.nanoTime() - lastSeen > CLIENT_TIMEOUT_NS) {
                 client = null   // el cliente se fue: dejamos de transmitir
-                applyButtons(0) // y soltamos sus botones
+                releaseAll() // y soltamos sus botones
             }
             if (i < 0) continue
 
