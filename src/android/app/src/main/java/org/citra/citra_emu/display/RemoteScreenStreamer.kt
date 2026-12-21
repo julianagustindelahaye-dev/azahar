@@ -52,6 +52,16 @@ class RemoteScreenStreamer {
         private const val MAX_FRAGS = 200
         private const val CLIENT_TIMEOUT_NS = 3_000_000_000L
 
+        /** Bits del mensaje de botones: A B X Y L R START SELECT UP DOWN LEFT RIGHT. */
+        private val BUTTON_CODES = intArrayOf(
+            NativeLibrary.ButtonType.BUTTON_A, NativeLibrary.ButtonType.BUTTON_B,
+            NativeLibrary.ButtonType.BUTTON_X, NativeLibrary.ButtonType.BUTTON_Y,
+            NativeLibrary.ButtonType.TRIGGER_L, NativeLibrary.ButtonType.TRIGGER_R,
+            NativeLibrary.ButtonType.BUTTON_START, NativeLibrary.ButtonType.BUTTON_SELECT,
+            NativeLibrary.ButtonType.DPAD_UP, NativeLibrary.ButtonType.DPAD_DOWN,
+            NativeLibrary.ButtonType.DPAD_LEFT, NativeLibrary.ButtonType.DPAD_RIGHT
+        )
+
         /** Forces "secondary display enabled, layout = bottom screen". */
         fun configureSettings() {
             val s = CitraSettings.activeSettings
@@ -70,6 +80,7 @@ class RemoteScreenStreamer {
     @Volatile private var lastSeen = 0L
     @Volatile private var framesOut = 0    // frames que salieron del codificador
     @Volatile private var touchesRx = 0    // toques recibidos del cliente
+    @Volatile private var buttonMask = 0   // botones que el cliente tiene apretados
 
     private var codec: MediaCodec? = null
     private var inputSurface: Surface? = null
@@ -142,6 +153,7 @@ class RemoteScreenStreamer {
         if (!running) return
         running = false
         active = false
+        applyButtons(0)
         try { NativeLibrary.secondarySurfaceDestroyed() } catch (_: Throwable) {}
         socket?.close()
         threads.forEach { it.interrupt() }
@@ -170,6 +182,8 @@ class RemoteScreenStreamer {
         val p = DatagramPacket(buf, buf.size)
         var lastSeq = 0
         var haveSeq = false
+        var lastBtnSeq = 0
+        var haveBtnSeq = false
         var touching = false
 
         while (running) {
@@ -185,6 +199,8 @@ class RemoteScreenStreamer {
             if (client != from) {          // cliente nuevo (o cambió de puerto)
                 client = from
                 haveSeq = false
+                haveBtnSeq = false
+                applyButtons(0)
                 requestKeyFrame()
             }
             lastSeen = System.nanoTime()
@@ -192,6 +208,15 @@ class RemoteScreenStreamer {
             when (buf[0].toInt()) {
                 1 -> sendStatus(s, from)
                 3 -> requestKeyFrame()
+                4 -> if (p.length >= 7) {
+                    val bseq = ((buf[1].toInt() and 0xFF) shl 24) or ((buf[2].toInt() and 0xFF) shl 16) or
+                        ((buf[3].toInt() and 0xFF) shl 8) or (buf[4].toInt() and 0xFF)
+                    if (!(haveBtnSeq && (bseq - lastBtnSeq) <= 0)) {
+                        haveBtnSeq = true
+                        lastBtnSeq = bseq
+                        applyButtons(((buf[5].toInt() and 0xFF) shl 8) or (buf[6].toInt() and 0xFF))
+                    }
+                }
                 2 -> if (p.length >= 10) {
                     val seq = ((buf[1].toInt() and 0xFF) shl 24) or
                         ((buf[2].toInt() and 0xFF) shl 16) or
@@ -223,6 +248,20 @@ class RemoteScreenStreamer {
             }
         }
         if (touching) NativeLibrary.onSecondaryTouchEvent(0f, 0f, false)
+    }
+
+    /** Aplica el estado de botones del cliente; solo manda al emulador los que cambiaron. */
+    @Synchronized
+    private fun applyButtons(newMask: Int) {
+        val changed = newMask xor buttonMask
+        if (changed == 0) return
+        for (i in BUTTON_CODES.indices) {
+            if (((changed shr i) and 1) != 0) {
+                val pressed = ((newMask shr i) and 1) != 0
+                NativeLibrary.onGamePadEvent("DualScreenRemote", BUTTON_CODES[i], if (pressed) 1 else 0)
+            }
+        }
+        buttonMask = newMask
     }
 
     /** Respuesta al HELLO: 9 bytes [0x80][framesOut u32][touchesRx u32] para diagnóstico. */
@@ -257,6 +296,7 @@ class RemoteScreenStreamer {
 
             if (client != null && System.nanoTime() - lastSeen > CLIENT_TIMEOUT_NS) {
                 client = null   // el cliente se fue: dejamos de transmitir
+                applyButtons(0) // y soltamos sus botones
             }
             if (i < 0) continue
 
